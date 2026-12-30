@@ -3,11 +3,17 @@
  * lifecycle and provides debounced search over the live event feed.
  *
  * Features:
- * - Lazily instantiates the Web Worker on first search
+ * - Lazily instantiates the Web Worker on first use
  * - Debounces search queries (300ms default)
  * - Incrementally updates the index as new events arrive
+ * - Re-runs the active query when the index changes
  * - Properly terminates the worker on unmount
- * - Provides a synchronous main-thread fallback when Web Workers are unavailable
+ *
+ * Fallback: if the worker cannot be created or crashes (no Web Worker support,
+ * blocked by CSP, script fails to load), search runs synchronously on the main
+ * thread. It requires every query word to appear in the event text, and does
+ * not rank results like the worker does. `isFallback` is set so the UI can say
+ * so.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -21,9 +27,14 @@ export interface UseEventSearchOptions {
   defaultLimit?: number;
 }
 
+type SearchHits = Array<{ id: string; score: number }>;
+type SearchOptions = { contractId?: string; limit?: number };
+
 export interface UseEventSearchResult {
   /** Search results matching the current query. */
-  results: Array<{ id: string; score: number }>;
+  results: SearchHits;
+  /** Query that produced `results`, or null when there are none to apply. */
+  resultsQuery: string | null;
   /** Whether a search is currently in progress. */
   isSearching: boolean;
   /** Whether the search index is built and ready. */
@@ -33,7 +44,7 @@ export interface UseEventSearchResult {
   /** Whether the search is running on the main thread (no Web Worker). */
   isFallback: boolean;
   /** Execute a search query. Results arrive asynchronously. */
-  search: (query: string, opts?: { contractId?: string; limit?: number }) => void;
+  search: (query: string, opts?: SearchOptions) => void;
   /** Clear current search results. */
   clearResults: () => void;
   /** Build or rebuild the search index from the given events. */
@@ -52,37 +63,31 @@ function computeEventsHash(events: TranslatedEvent[]): string {
 }
 
 /**
- * Simple main-thread search fallback for environments without Web Worker support.
- * Does a basic case-insensitive substring match over the description field.
+ * Main-thread search used when the Web Worker is unavailable.
+ * Every word of the query must appear somewhere in the event's text.
  */
 function syncSearch(
   events: TranslatedEvent[],
   query: string,
-  opts: { contractId?: string; limit?: number } = {}
-): Array<{ id: string; score: number }> {
-  const q = query.toLowerCase();
-  const limit = opts.limit ?? 50;
-  const results: Array<{ id: string; score: number }> = [];
+  opts: SearchOptions
+): SearchHits {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const results: SearchHits = [];
 
   for (const event of events) {
-    if (opts.contractId && event.raw.contractId !== opts.contractId) continue;
+    const { id, contractId, topics, ledger } = event.raw;
+    if (opts.contractId && contractId !== opts.contractId) continue;
 
-    const desc = (event.description ?? "").toLowerCase();
-    const fnName = (event.eventType ?? "").toLowerCase();
-    const contractId = (event.raw.contractId ?? "").toLowerCase();
+    const text = [id, contractId, event.eventType, event.description, ...(topics ?? []), ledger]
+      .join(" ")
+      .toLowerCase();
 
-    let score = 0;
-    if (desc.includes(q)) score += 10;
-    if (fnName.includes(q)) score += 5;
-    if (contractId.includes(q)) score += 3;
-
-    if (score > 0) {
-      results.push({ id: event.raw.id, score });
+    if (terms.every((term) => text.includes(term))) {
+      results.push({ id, score: terms.length });
     }
   }
 
-  results.sort((a, b) => b.score - a.score);
-  return results.slice(0, limit);
+  return results.slice(0, opts.limit);
 }
 
 export function useEventSearch(
@@ -90,7 +95,8 @@ export function useEventSearch(
 ): UseEventSearchResult {
   const { debounceMs = 300, defaultLimit = 50 } = options;
 
-  const [results, setResults] = useState<Array<{ id: string; score: number }>>([]);
+  const [results, setResults] = useState<SearchHits>([]);
+  const [resultsQuery, setResultsQuery] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [isIndexed, setIsIndexed] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,55 +104,96 @@ export function useEventSearch(
 
   const clientRef = useRef<EventSearchClient | null>(null);
   const fallbackEventsRef = useRef<TranslatedEvent[]>([]);
+  const fallbackRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  // The query currently being shown. A new object per query, so late responses
+  // for a superseded or cleared query can be recognised and dropped.
+  const activeSearchRef = useRef<{ query: string; opts?: SearchOptions } | null>(null);
+
+  const cancelDebounce = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
 
   // Cleanup on unmount.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
+      cancelDebounce();
       clientRef.current?.destroy();
       clientRef.current = null;
     };
-  }, []);
+  }, [cancelDebounce]);
+
+  const runSearch = useCallback(() => {
+    const active = activeSearchRef.current;
+    if (!active) return;
+    const opts = { limit: defaultLimit, ...active.opts };
+
+    const apply = (hits: SearchHits) => {
+      if (!mountedRef.current || activeSearchRef.current !== active) return;
+      setResults(hits);
+      setResultsQuery(active.query);
+      setIsSearching(false);
+      setError(null);
+    };
+
+    const client = clientRef.current;
+    if (fallbackRef.current || !client) {
+      apply(syncSearch(fallbackEventsRef.current, active.query, opts));
+      return;
+    }
+
+    client
+      .search(active.query, opts)
+      .then(apply)
+      .catch((err) => {
+        // After a worker failure the fallback takes over; nothing to report.
+        if (!mountedRef.current || fallbackRef.current) return;
+        if (activeSearchRef.current !== active) return;
+        setError(err instanceof Error ? err.message : "Search failed");
+        setIsSearching(false);
+      });
+  }, [defaultLimit]);
+
+  /** Refreshes the results on screen after the index changed. */
+  const refreshResults = useCallback(() => {
+    // A pending debounce will search the updated index anyway.
+    if (!debounceTimerRef.current) runSearch();
+  }, [runSearch]);
+
+  const enterFallback = useCallback(() => {
+    console.warn(
+      "[useEventSearch] Web Worker unavailable, falling back to main-thread search"
+    );
+    fallbackRef.current = true;
+    if (!mountedRef.current) return;
+    setIsFallback(true);
+    setIsIndexed(true);
+    setError(null);
+    refreshResults();
+  }, [refreshResults]);
 
   const ensureClient = useCallback(() => {
-    if (!clientRef.current) {
-      try {
-        clientRef.current = new EventSearchClient();
-      } catch (err) {
-        // Web Worker not supported — fall back to synchronous main-thread search.
-        console.warn(
-          "[useEventSearch] Web Worker unavailable, falling back to main-thread search"
-        );
-        setIsFallback(true);
-        setError(null);
-      }
+    if (!clientRef.current && !fallbackRef.current) {
+      clientRef.current = new EventSearchClient({ onWorkerError: enterFallback });
     }
-    return clientRef.current;
-  }, []);
+    return fallbackRef.current ? null : clientRef.current;
+  }, [enterFallback]);
 
   const buildIndex = useCallback(
     (events: TranslatedEvent[]) => {
-      const client = ensureClient();
+      // Kept up to date even in worker mode, in case the worker dies later.
       fallbackEventsRef.current = events;
+      const client = ensureClient();
+      if (!client) return;
 
-      if (!client) {
-        // Fallback mode: mark as indexed immediately.
-        if (mountedRef.current) {
-          setIsIndexed(true);
-          setError(null);
-        }
-        return;
-      }
-
-      const hash = computeEventsHash(events);
       client
-        .buildIndex(events, hash)
+        .buildIndex(events, computeEventsHash(events))
         .then(() => {
           if (mountedRef.current) {
             setIsIndexed(true);
@@ -154,7 +201,7 @@ export function useEventSearch(
           }
         })
         .catch((err) => {
-          if (mountedRef.current) {
+          if (mountedRef.current && !fallbackRef.current) {
             setError(err instanceof Error ? err.message : "Failed to build index");
           }
         });
@@ -162,114 +209,84 @@ export function useEventSearch(
     [ensureClient]
   );
 
+  // The worker handles messages in order, so updates sent while the initial
+  // build is still in flight are applied after it — no need to wait for it.
   const addEvents = useCallback(
     (events: TranslatedEvent[]) => {
+      fallbackEventsRef.current = [...fallbackEventsRef.current, ...events];
       const client = ensureClient();
-
       if (!client) {
-        // Fallback: append to the local events list.
-        fallbackEventsRef.current = [...fallbackEventsRef.current, ...events];
+        refreshResults();
         return;
       }
 
-      if (!isIndexed) return;
-
       client
         .addEvents(events)
+        .then(refreshResults)
         .catch((err) => {
-          if (mountedRef.current) {
+          if (mountedRef.current && !fallbackRef.current) {
             console.error("[useEventSearch] Failed to add events:", err);
           }
         });
     },
-    [ensureClient, isIndexed]
+    [ensureClient, refreshResults]
   );
 
   const removeEvents = useCallback(
     (eventIds: string[]) => {
+      const idSet = new Set(eventIds);
+      fallbackEventsRef.current = fallbackEventsRef.current.filter(
+        (e) => !idSet.has(e.raw.id)
+      );
       const client = ensureClient();
-
       if (!client) {
-        const idSet = new Set(eventIds);
-        fallbackEventsRef.current = fallbackEventsRef.current.filter(
-          (e) => !idSet.has(e.raw.id)
-        );
+        refreshResults();
         return;
       }
 
-      if (!isIndexed) return;
-
       client
         .removeEvents(eventIds)
+        .then(refreshResults)
         .catch((err) => {
-          if (mountedRef.current) {
+          if (mountedRef.current && !fallbackRef.current) {
             console.error("[useEventSearch] Failed to remove events:", err);
           }
         });
     },
-    [ensureClient, isIndexed]
-  );
-
-  const search = useCallback(
-    (query: string, opts?: { contractId?: string; limit?: number }) => {
-      const client = ensureClient();
-
-      // Clear any pending debounced search.
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-
-      if (!query.trim()) {
-        setResults([]);
-        setIsSearching(false);
-        return;
-      }
-
-      setIsSearching(true);
-
-      debounceTimerRef.current = setTimeout(() => {
-        if (!client) {
-          // Synchronous fallback: search on main thread.
-          const hits = syncSearch(fallbackEventsRef.current, query, {
-            limit: defaultLimit,
-            ...opts,
-          });
-          if (mountedRef.current) {
-            setResults(hits);
-            setIsSearching(false);
-          }
-          return;
-        }
-
-        client
-          .search(query, { limit: defaultLimit, ...opts })
-          .then((hits) => {
-            if (mountedRef.current) {
-              setResults(hits);
-              setIsSearching(false);
-            }
-          })
-          .catch((err) => {
-            if (mountedRef.current) {
-              setError(err instanceof Error ? err.message : "Search failed");
-              setIsSearching(false);
-            }
-          });
-      }, debounceMs);
-    },
-    [ensureClient, debounceMs, defaultLimit]
+    [ensureClient, refreshResults]
   );
 
   const clearResults = useCallback(() => {
+    cancelDebounce();
+    activeSearchRef.current = null;
     setResults([]);
+    setResultsQuery(null);
     setIsSearching(false);
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current);
-    }
-  }, []);
+  }, [cancelDebounce]);
+
+  const search = useCallback(
+    (query: string, opts?: SearchOptions) => {
+      if (!query.trim()) {
+        clearResults();
+        return;
+      }
+
+      cancelDebounce();
+      ensureClient();
+      setIsSearching(true);
+
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
+        activeSearchRef.current = { query, opts };
+        runSearch();
+      }, debounceMs);
+    },
+    [ensureClient, cancelDebounce, clearResults, runSearch, debounceMs]
+  );
 
   return {
     results,
+    resultsQuery,
     isSearching,
     isIndexed,
     error,

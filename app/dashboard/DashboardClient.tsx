@@ -56,6 +56,8 @@ export function DashboardClient({
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [searchValue, setSearchValue] = useState("");
+  // Full-text query, kept apart from the contract-ID `searchValue`.
+  const [textQuery, setTextQuery] = useState("");
   const [searchedContract, setSearchedContract] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<RawEvent[] | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -66,6 +68,7 @@ export function DashboardClient({
   // lookup below, which hits the server-side historical API.
   const {
     results: searchHits,
+    resultsQuery,
     isSearching,
     isIndexed,
     error: searchError,
@@ -74,7 +77,9 @@ export function DashboardClient({
     clearResults: clearClientSearch,
     buildIndex,
     addEvents: addSearchEvents,
-  } = useEventSearch({ debounceMs: 300 });
+    removeEvents: removeSearchEvents,
+    // The feed filters by hits, so it needs every match, not just a top slice.
+  } = useEventSearch({ debounceMs: 300, defaultLimit: Number.MAX_SAFE_INTEGER });
 
   const { language } = useLanguage();
   const { network } = useNetwork();
@@ -119,39 +124,55 @@ export function DashboardClient({
   // O(total events) on every WebSocket message, which does not hold up at feed
   // volume — the worker's ADD_EVENTS protocol exists precisely to avoid that.
   //
-  // Tracking indexed IDs in a ref (rather than diffing arrays by identity)
+  // Tracking what is indexed in a ref (rather than diffing arrays by identity)
   // keeps this correct when the same event arrives twice, or when a re-render
-  // produces new object identities for events already in the index.
-  const indexedIdsRef = useRef<Set<string>>(new Set());
-  const indexBuiltRef = useRef(false);
+  // produces new object identities for events already in the index. The stored
+  // text detects re-translation (custom ABI upload/removal) under the same id.
+  const indexedRef = useRef<Map<string, string> | null>(null);
+
+  // The hook destroys the worker on cleanup. Forget what was indexed so that a
+  // re-run of the effects (React Strict Mode) builds the new worker's index.
+  useEffect(
+    () => () => {
+      indexedRef.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
-    if (allEvents.length === 0) return;
+    const textOf = (event: TranslatedEvent) =>
+      `${event.eventType ?? ""} ${event.description ?? ""}`;
+    const indexed = indexedRef.current;
 
-    if (!indexBuiltRef.current) {
+    if (!indexed) {
       buildIndex(allEvents);
-      indexBuiltRef.current = true;
-      indexedIdsRef.current = new Set(allEvents.map((event) => event.raw.id));
+      indexedRef.current = new Map(
+        allEvents.map((event) => [event.raw.id, textOf(event)])
+      );
       return;
     }
 
-    const unindexed = allEvents.filter(
-      (event) => !indexedIdsRef.current.has(event.raw.id)
+    const pending = allEvents.filter(
+      (event) => indexed.get(event.raw.id) !== textOf(event)
     );
-    if (unindexed.length === 0) return;
+    if (pending.length === 0) return;
 
-    addSearchEvents(unindexed);
-    for (const event of unindexed) {
-      indexedIdsRef.current.add(event.raw.id);
+    const changed = pending.filter((event) => indexed.has(event.raw.id));
+    if (changed.length > 0) {
+      removeSearchEvents(changed.map((event) => event.raw.id));
     }
-  }, [allEvents, buildIndex, addSearchEvents]);
+    addSearchEvents(pending);
+    for (const event of pending) {
+      indexed.set(event.raw.id, textOf(event));
+    }
+  }, [allEvents, buildIndex, addSearchEvents, removeSearchEvents]);
 
   // When client search hits come back, filter the event list to show only matches.
   const filteredEvents = useMemo(() => {
     let events = allEvents;
 
-    // Apply client-side search filter if there are search hits and a query is active.
-    if (searchHits.length > 0 && searchValue) {
+    // Apply the search filter once it has answered; no hits means no rows.
+    if (resultsQuery !== null) {
       const hitIds = new Set(searchHits.map((h) => h.id));
       events = events.filter((event) => hitIds.has(event.raw.id));
     }
@@ -196,7 +217,7 @@ export function DashboardClient({
 
       return true;
     });
-  }, [allEvents, searchHits, searchValue, filters]);
+  }, [allEvents, searchHits, resultsQuery, filters]);
 
   const handleNewEvent = useCallback(
     (event: TranslatedEvent): void => {
@@ -219,7 +240,6 @@ export function DashboardClient({
       if (!normalized) {
         setSearchResults(null);
         setError(null);
-        clearClientSearch();
         return;
       }
 
@@ -254,13 +274,13 @@ export function DashboardClient({
         setIsLoading(false);
       }
     },
-    [setFilters, clearClientSearch]
+    [setFilters]
   );
 
   // Client-side full-text search handler (separate from contract ID search).
   const handleClientSearch = useCallback(
     function (query: string): void {
-      setSearchValue(query);
+      setTextQuery(query);
       if (!query.trim()) {
         clearClientSearch();
         return;
@@ -336,7 +356,7 @@ export function DashboardClient({
                   ? "Full-text search events (powered by Web Worker)..."
                   : "Building search index…"
               }
-              value={searchValue}
+              value={textQuery}
               onChange={(e) => handleClientSearch(e.target.value)}
               className="h-10 w-full rounded-lg border bg-background pl-9 pr-4 text-sm focus:outline-none focus:ring-2 focus:ring-ring font-mono"
               aria-label="Full-text event search"
@@ -495,7 +515,7 @@ export function DashboardClient({
             density={prefs.density}
             onToggleColumn={toggleColumn}
             onDensityChange={(d) => update({ density: d })}
-            highlightQuery={searchValue}
+            highlightQuery={textQuery}
           />
         )}
       </section>

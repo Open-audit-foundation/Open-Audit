@@ -18,12 +18,6 @@ type PendingMap = Map<string, {
     reject: (e: any) => void;
 }>;
 
-function safeWorkerPath(): string {
-    // Next.js resolves worker URL differently depending on bundler.
-    // `new URL(..., import.meta.url)` works with webpack + next.
-    return new URL("./eventSearch.worker.ts", import.meta.url).toString();
-}
-
 /**
  * Client wrapper for the in-browser event search worker.
  *
@@ -42,11 +36,34 @@ export class EventSearchClient {
     private pending: PendingMap = new Map();
     private builtForEventsHash: string | null = null;
     private destroyed = false;
+    private failure: Error | null = null;
+
+    constructor(private readonly options: { onWorkerError?: (error: Error) => void } = {}) {}
+
+    /** Terminates a broken worker and rejects everything still waiting on it. */
+    private fail(message: string) {
+        const error = new Error(message);
+        this.failure = error;
+        this.worker?.terminate();
+        this.worker = null;
+        this.pending.forEach((p) => p.reject(error));
+        this.pending.clear();
+        this.options.onWorkerError?.(error);
+    }
 
     private ensureWorker() {
-        if (this.worker || this.destroyed) return;
-        // eslint-disable-next-line no-new
-        this.worker = new Worker(safeWorkerPath(), { type: "module" });
+        if (this.worker || this.destroyed || this.failure) return;
+        try {
+            // Keep `new URL(...)` inline: bundlers only compile the worker when it
+            // appears directly inside `new Worker(...)`. Otherwise the raw .ts file
+            // is emitted as a static asset and the worker never runs.
+            this.worker = new Worker(new URL("./eventSearch.worker.ts", import.meta.url), {
+                type: "module",
+            });
+        } catch (err) {
+            this.fail(err instanceof Error ? err.message : String(err));
+            return;
+        }
         this.worker.onmessage = (e: MessageEvent<any>) => {
             const msg = e.data;
             if (!msg?.requestId) return;
@@ -59,6 +76,7 @@ export class EventSearchClient {
         };
         this.worker.onerror = (e) => {
             console.error("[EventSearchClient] Worker error:", e.message);
+            this.fail(e.message || "Search worker failed to load");
         };
     }
 
@@ -66,7 +84,7 @@ export class EventSearchClient {
         this.ensureWorker();
         const requestId = msg.requestId;
         return new Promise((resolve, reject) => {
-            if (!this.worker) return reject(new Error("Worker not initialized"));
+            if (!this.worker) return reject(this.failure ?? new Error("Worker not initialized"));
             this.pending.set(requestId, { resolve: resolve as any, reject });
             this.worker.postMessage(msg);
         });

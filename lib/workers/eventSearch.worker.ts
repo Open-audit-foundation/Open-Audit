@@ -472,8 +472,8 @@ function scoreDocuments(query: string, contractId?: string, limit: number = 50) 
         const candidates = contractId ? contractIdToDocIds.get(contractId) ?? [] : docs.map((_, i) => i);
         const hits: Array<{ id: string; score: number }> = [];
         for (const docIdx of candidates) {
-            const text = docs[docIdx].text;
-            if (text.includes(normQuery)) {
+            // Normalize like the query, so partial words match regardless of case.
+            if (normalize(docs[docIdx].text).includes(normQuery)) {
                 const score = 1 + Math.min(20, normQuery.length);
                 hits.push({ id: docs[docIdx].id, score });
             }
